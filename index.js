@@ -2,6 +2,9 @@ const axios = require("axios");
 const fs = require("fs");
 const path = require("path");
 const chalk = require("chalk");
+const { proxyConfig } = require("./proxy");
+
+const PROXY = proxyConfig();
 
 /**
  * 核心逻辑 1：清洗数据格式 (保持你的原始定义)
@@ -56,7 +59,8 @@ function transformToCardData(raw) {
  */
 
 // ====== 只需要改这个 ======
-const SEASON_KEY = "2026-07"; // 例如：2026-01 / 2026-04 / 2026-07 / 2026-10
+// 也可以命令行传：node index.js 2026-10
+const SEASON_KEY = process.argv[2] || "2026-07"; // 例如：2026-01 / 2026-04 / 2026-07 / 2026-10
 // =========================
 
 function seasonKeyToMonthTag(seasonKey) {
@@ -69,6 +73,13 @@ function seasonKeyToMonthTag(seasonKey) {
 }
 
 const TAG_QUERY = [seasonKeyToMonthTag(SEASON_KEY), "日本"];
+
+if (!TAG_QUERY[0]) {
+  console.error(
+    chalk.red(`✗ SEASON_KEY 格式不对：${SEASON_KEY}（应为 YYYY-MM，例如 2026-10）`),
+  );
+  process.exit(1);
+}
 
 function getBeijingLastUpdated() {
   const now = new Date();
@@ -108,12 +119,41 @@ function updateLibraryIndex(seasonKey, count) {
 
   fs.writeFileSync(libraryPath, JSON.stringify(lib, null, 2));
 }
+/**
+ * 按季度过滤：搜索结果是所有挂「本季」tag 的条目，里面混了一堆跨季续作、
+ * 剧场版、WEB 短片、动态漫画、纪念 CM……这里按开播日把不在本季的剔掉。
+ * 开播日缺失的条目保留。
+ */
+function seasonDateRange(seasonKey) {
+  const m = String(seasonKey || "").match(/^(\d{4})-(\d{2})$/);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const start = new Date(Date.UTC(year, month - 1, 1));
+  const end = new Date(Date.UTC(year, month + 2, 0)); // 季度最后一天
+  const fmt = (d) => d.toISOString().slice(0, 10);
+  return { start: fmt(start), end: fmt(end) };
+}
+
+function filterBySeason(items, range) {
+  if (!range) return { kept: items, dropped: [] };
+  const kept = [];
+  const dropped = [];
+  for (const item of items) {
+    const d = (item.date || "").slice(0, 10);
+    if (d && (d < range.start || d > range.end)) dropped.push(item);
+    else kept.push(item);
+  }
+  return { kept, dropped };
+}
+
 async function getNewAnimeIds() {
   let offset = 0;
-  let allIds = [];
+  const found = new Map(); // id -> 搜索结果（保留 date 等字段用于季度过滤）
   let total = 0;
 
   console.log(chalk.blue.bold(`\n🔍 开始全量检索标签: [${TAG_QUERY}] ...`));
+  console.log(chalk.blue(PROXY.url ? `🔌 代理: ${PROXY.url}` : "🌐 代理: 未检测到，直连"));
 
   do {
     try {
@@ -130,13 +170,14 @@ async function getNewAnimeIds() {
           filter: { type: [2], tag: TAG_QUERY },
         },
         headers: { "User-Agent": "Ayasen/SentinelProject/1.0" },
+        proxy: PROXY.config,
       });
       const items = data.data || [];
       total = data.total || 0;
 
       if (items.length > 0) {
-        allIds = allIds.concat(items.map((item) => item.id));
-        console.log(chalk.gray(`  [进度] 已捕获 ${allIds.length} / ${total}`));
+        items.forEach((item) => found.set(item.id, item));
+        console.log(chalk.gray(`  [进度] 已捕获 ${found.size} / ${total}`));
         offset += data.limit;
       } else {
         break;
@@ -151,9 +192,22 @@ async function getNewAnimeIds() {
       );
       break;
     }
-  } while (allIds.length < total);
+  } while (offset < total);
 
-  const uniqueIds = [...new Set(allIds)];
+  const range = seasonDateRange(SEASON_KEY);
+  const { kept, dropped } = filterBySeason([...found.values()], range);
+  if (dropped.length > 0) {
+    console.log(
+      chalk.yellow(
+        `🧹 已过滤 ${dropped.length} 条不在本季开播的条目（${range.start} ~ ${range.end}）：`,
+      ),
+    );
+    dropped.forEach((item) =>
+      console.log(chalk.gray(`   - ${item.name_cn || item.name} (${item.date})`)),
+    );
+  }
+
+  const uniqueIds = kept.map((item) => item.id);
   console.log(
     chalk.green(`✨ 检索完成，共锁定 ${uniqueIds.length} 部新番 ID\n`),
   );
@@ -170,11 +224,9 @@ async function startSentinePipeline(idList) {
     try {
       const response = await axios.get(`https://api.bgm.tv/v0/subjects/${id}`, {
         headers: { "User-Agent": "Ayasen/SentinelProject/1.0" },
+        proxy: PROXY.config,
       });
-      console.log(response.data);
-
       const cleaned = transformToCardData(response.data);
-      console.log(cleaned);
       finalLibrary.push(cleaned);
 
       console.log(chalk.green(`  [OK] ${cleaned.title}`));
@@ -218,4 +270,8 @@ async function main() {
   }
 }
 
-main();
+if (require.main === module) {
+  main();
+}
+
+module.exports = { seasonDateRange, filterBySeason, transformToCardData };

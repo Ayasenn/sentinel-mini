@@ -10,6 +10,8 @@
  */
 const fs = require('fs');
 const path = require('path');
+const axios = require('axios');
+const { proxyConfig } = require('./proxy');
 
 // ====== 可选手动指定季节 ======
 const SEASON_KEY = null; // 例如 "2026-07"，null 表示更新最新一季
@@ -86,16 +88,21 @@ async function updateAll() {
 
         console.log(`📡 [${seasonKey}] 正在为 ${animeList.length} 部番剧同步最新情报...`);
 
+        const proxy = proxyConfig();
+        console.log(proxy.url ? `🔌 代理: ${proxy.url}` : '🌐 代理: 未检测到，直连');
+
         for (let i = 0; i < animeList.length; i++) {
             const anime = animeList[i];
             if (!anime.id) continue;
 
             try {
-                const res = await fetch(`https://api.bgm.tv/v0/subjects/${anime.id}`, {
-                    headers: { 'User-Agent': UA }
+                const res = await axios.get(`https://api.bgm.tv/v0/subjects/${anime.id}`, {
+                    headers: { 'User-Agent': UA },
+                    timeout: 20000,
+                    proxy: proxy.config,
                 });
 
-                const info = await res.json();
+                const info = res.data;
 
                 if (info.rating) {
                     anime.score = info.rating.score || 0;
